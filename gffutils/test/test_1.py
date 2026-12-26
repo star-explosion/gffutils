@@ -1,4 +1,5 @@
 import warnings
+from io import StringIO
 from textwrap import dedent
 from . import expected
 from gffutils import example_filename, create, feature
@@ -372,6 +373,26 @@ def test_random_chr():
             ",".join([entry.featuretype for entry in mRNAs])
         )
     print("Parsed random chromosome successfully.")
+
+
+def test_write_gene_recs_orders_by_total_exon_length():
+    records = [
+        "chr1\t.\tgene\t1\t100\t.\t+\t.\tID=g",
+        "chr1\t.\tmRNA\t1\t100\t.\t+\t.\tID=a;Parent=g",
+        "chr1\t.\tmRNA\t1\t80\t.\t+\t.\tID=b;Parent=g",
+        "chr1\t.\texon\t1\t10\t.\t+\t.\tID=e1;Parent=a,b",
+        "chr1\t.\texon\t91\t100\t.\t+\t.\tID=e2;Parent=a",
+        "chr1\t.\texon\t61\t80\t.\t+\t.\tID=e3;Parent=b",
+    ]
+    db = gffutils.create_db(
+        "\n".join(records), ":memory:", from_string=True, keep_order=True
+    )
+    out = StringIO()
+    gffwriter.GFFWriter(out, with_header=False).write_gene_recs(db, "g")
+    # b has a shorter genomic span but more exonic bases than a.
+    assert out.getvalue().splitlines() == [
+        records[i] for i in (0, 2, 3, 5, 1, 3, 4)
+    ]
 
 
 def test_gffwriter():

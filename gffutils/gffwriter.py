@@ -115,22 +115,15 @@ class GFFWriter:
         gene_rec = db[gene_id]
         # Output gene record
         self.write_rec(gene_rec)
-        # Get each mRNA's lengths
-        mRNA_lens = {}
-        c = list(db.children(gene_id, featuretype="mRNA"))
-        for mRNA in db.children(gene_id, featuretype="mRNA"):
-            mRNA_lens[mRNA.id] = sum(
-                len(exon) for exon in db.children(mRNA, featuretype="exon")
-            )
-        # Sort mRNAs by length
-        sorted_mRNAs = sorted(mRNA_lens.items(), key=lambda x: x[1], reverse=True)
-        for curr_mRNA in sorted_mRNAs:
-            mRNA_id = curr_mRNA[0]
-            mRNA_rec = db[mRNA_id]
-            # Write mRNA record to file
-            self.write_rec(mRNA_rec)
-            # Write mRNA's children records to file
-            self.write_mRNA_children(db, mRNA_id)
+
+        def exon_length(mrna):
+            return sum(len(exon) for exon in db.children(mrna, featuretype="exon"))
+
+        mrnas = db.children(gene_id, featuretype="mRNA")
+        for mrna in sorted(mrnas, key=exon_length, reverse=True):
+            self.write_rec(mrna)
+            self.write_mRNA_children(db, mrna.id)
+
         # Write non-mRNA children of gene (only level1)
         for gene_child in db.children(gene_id, level=1):
             if gene_child.featuretype != "mRNA":
