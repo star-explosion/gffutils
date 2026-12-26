@@ -1,0 +1,111 @@
+name: Compare gene output, query counts and write times
+on:
+  push:
+    branches: ['verify/gffwriter-6b84330']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.11', '3.12']
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: d2629c9883c10eada9e8314729ecd0601a913bce
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = d2629c9883c10eada9e8314729ecd0601a913bce
+          test "$(git rev-parse HEAD^)" = 6b84330f472dd2b4c69e36f319da7ade95bd5961
+          git diff --check HEAD^ HEAD
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install dependencies and build package
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bedtools
+          python -m pip install build
+          python -m build
+          python -m pip install -e '.[test,optional]'
+          bedtools --version
+      - name: Check gene record order
+        run: python -m pytest -q gffutils/test/test_1.py::test_write_gene_recs_orders_by_total_exon_length
+      - name: Measure complete writes and compare bytes
+        if: matrix.python == '3.12'
+        run: |
+          python -u - <<'PY'
+          import io, gc, sqlite3, statistics, time, platform, subprocess
+          from pathlib import Path
+          import gffutils as gf
+          import gffutils.gffwriter as gw
+          print('ENV', platform.python_version(), sqlite3.sqlite_version, gf.__version__, gw.__file__)
+          assert Path(gw.__file__).resolve() == Path('gffutils/gffwriter.py').resolve()
+          parent = subprocess.check_output(['git', 'show', 'HEAD^:gffutils/gffwriter.py'], text=True)
+          ns = {}
+          exec(compile(parent, 'parent/gffwriter.py', 'exec'), ns)
+          versions = [ns['GFFWriter'], gw.GFFWriter]
+          def write(cls, db, genes):
+              out = io.StringIO()
+              writer = cls(out, with_header=False)
+              for gene in genes:
+                  writer.write_gene_recs(db, gene)
+              return out.getvalue()
+          def check(db, genes, label, bench=False):
+              mrnas=sum(1 for g in genes for _ in db.children(g,featuretype='mRNA'))
+              queries=[]
+              values=[]
+              for cls in versions:
+                  count=[0]
+                  def trace(sql):
+                      if sql.lstrip().upper().startswith('SELECT'):
+                          count[0]+=1
+                  db.conn.set_trace_callback(trace)
+                  values.append(write(cls,db,genes).encode())
+                  db.conn.set_trace_callback(None)
+                  queries.append(count[0])
+              assert values[0]==values[1] and values[0]
+              print('CONTROL',label,len(genes),'genes',mrnas,'mRNAs',len(values[0]),'bytes identical',queries,'SELECTs')
+              assert queries[0]-queries[1]==len(genes)+mrnas
+              if not bench:
+                  return
+              times=[[],[]]
+              for r in range(8):
+                  for i in [r%2,1-r%2]:
+                      gc.collect()
+                      start=time.perf_counter()
+                      result=write(versions[i],db,genes)
+                      times[i].append((time.perf_counter()-start)*1000)
+                      assert result.encode()==values[0]
+              old,new=map(statistics.median,times)
+              print('RESULT',label,'ms',round(old,3),round(new,3),'speedup',round(old/new,3))
+          tiny='''chr1 . gene 1 90 . + . ID=g
+          chr1 . mRNA 1 90 . + . ID=t1;Parent=g
+          chr1 . mRNA 1 90 . + . ID=t2;Parent=g
+          chr1 . mRNA 1 90 . + . ID=t3;Parent=g
+          chr1 . exon 10 20 . + . ID=e;Parent=t2,t1
+          chr1 . CDS 11 18 . + 0 ID=c;Parent=e
+          chr1 . ncRNA 5 75 . + . ID=nc;Parent=g
+          chr1 . gene 91 99 . + . ID=empty'''.replace(' ',chr(9))
+          db=gf.create_db(tiny,':memory:',from_string=True,keep_order=True)
+          check(db,['g','empty'],'tied lengths, shared and nested children, no exons, no mRNAs')
+          check(db,[db['g']],'Feature input')
+          for filename in ['FBgn0031208.gff','dmel-all-no-analysis-r5.49_50k_lines.gff']:
+              db=gf.create_db(gf.example_filename(filename),':memory:',keep_order=True,merge_strategy='create_unique')
+              genes=[g.id for g in db.features_of_type('gene')]
+              assert genes
+              check(db,genes,filename,bench=filename.startswith('dmel'))
+          PY
+      - name: Run unit and module doctests
+        if: always()
+        run: python -m pytest --tb=short
+      - name: Check documentation examples
+        if: matrix.python == '3.12' && always()
+        run: |
+          python -m pip install -e '.[docs]'
+          make -C doc doctest
