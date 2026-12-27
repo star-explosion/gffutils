@@ -1,0 +1,152 @@
+name: Compare GFF3 attribute quoting and full database exports
+on:
+  push:
+    branches: ['verify/gff3-quote-96c8bae']
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        upstream: [master, v0.15rc]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 96c8bae6dff47ee24b9a1453c9a419bb244c93e2
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify the exact parent and proposed changes
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 96c8bae6dff47ee24b9a1453c9a419bb244c93e2
+          test "$(git rev-parse HEAD^)" = 6b84330f472dd2b4c69e36f319da7ade95bd5961
+          git diff --check HEAD^ HEAD
+          git diff HEAD^ HEAD > ../quoting.patch
+          git show HEAD^:gffutils/parser.py > ../oldparser.py
+          if [ "${{ matrix.upstream }}" = v0.15rc ]; then
+            git fetch --no-tags --depth=1 https://github.com/daler/gffutils.git e041e0f34edb32ad2a1a5212e13877b9a40c6e24
+            git checkout --detach e041e0f34edb32ad2a1a5212e13877b9a40c6e24
+            cp gffutils/parser.py ../oldparser.py
+            git apply --check ../quoting.patch
+            git apply ../quoting.patch
+            sed -i '/^import collections$/i import re' gffutils/parser.py
+            git diff --check
+            git rev-parse HEAD
+            git diff --stat
+          fi
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bedtools
+          python -m pip install build
+          python -m build
+          python -m pip install -e '.[test,optional]'
+      - name: Compare GFF3 quoting choices and full exports
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import gc, platform, sqlite3, statistics, subprocess, time, random, itertools, re, sys
+          import gffutils as gf
+          from gffutils import parser as p, constants as k
+          assert Path(p.__file__).resolve() == Path('gffutils/parser.py').resolve()
+          print('ENV', platform.python_version(), sqlite3.sqlite_version, gf.__version__, p.__file__)
+          src = Path('gffutils/parser.py').read_text()
+          old = Path('../oldparser.py').read_text()
+          def reconstruct(text):
+              ns = dict(vars(p))
+              ns['table'] = str.maketrans({x:p.quoter[x] for x in p._to_quote})
+              ns['_escape'] = lambda m: p.quoter[m[0]]
+              code = text[text.index('def _reconstruct('):]
+              exec(compile(code, 'comparison.py', 'exec'), ns)
+              return ns['_reconstruct']
+          base=reconstruct(old)
+          new=p._reconstruct
+          target='                if type(i) is str and not _quote_pattern.search(i):\n                    attributes[k].append(i)'
+          assert src.count(target)==1
+          translate=reconstruct(src.replace(target,'                if type(i) is str:\n                    attributes[k].append(i.translate(table))'))
+          sub=reconstruct(src.replace(target,'                if type(i) is str:\n                    attributes[k].append(_quote_pattern.sub(_escape, i))'))
+          versions=[base, new, translate, sub]
+          print('VERSIONS 0 upstream, 1 plain string search (candidate), 2 translate, 3 re.sub')
+          class Custom(str):
+              def __iter__(self):
+                  return iter('a=b')
+          def attempt(fn, *args):
+              try:
+                  return fn(*args)
+              except Exception as e:
+                  return type(e),str(e)
+          rng=random.Random(219)
+          samples=[chr(x) for x in range(256)] + ['%20 你好 😀', '', 'e\u0301', 'α'*200, '%3B', 'x%=\t;\n&\r,', ' '.join(p._to_quote)]
+          samples.extend(''.join(rng.choices('abc三μ %;=\n\t,\x00β😀', k=rng.randrange(0,140))) for _ in range(125))
+          cases=0
+          for fmt, rep, keep, sort, ignore in itertools.product(['gff3','gtf'],[False, True],[False,True],[False,True],[False,True]):
+              d=dict(k.dialect,fmt=fmt)
+              d['repeated keys']=rep
+              k.ignore_url_escape_characters=ignore
+              for v in samples+[Custom('plain'),[''],['x',';'],None,33,b'bytes']:
+                  attrs={'Note':[v], 'ID':['x y','a;=,'], 'Blank':[]}
+                  expected=attempt(base,attrs,d,keep,sort)
+                  for f in versions[1:]:
+                      assert attempt(f,attrs,d,keep,sort)==expected,(v,fmt,rep,keep,sort,ignore)
+                  cases+=1
+          k.ignore_url_escape_characters=False
+          print('CONTROL',cases,'attribute cases including return values and exceptions')
+          def measure(label, run, which, cycles):
+              values = [[] for _ in which]
+              expected=None
+              for order in [list(which)] + [list(which[i:]+which[:i])[::sign] for _ in range(cycles) for sign in [1,-1] for i in range(len(which))]:
+                  for j in order:
+                      p._reconstruct=versions[j]
+                      gc.collect()
+                      start=time.perf_counter_ns()
+                      value=run()
+                      elapsed=(time.perf_counter_ns()-start)*1e-6
+                      if expected is None:
+                          expected=value
+                      assert value==expected,(label,j)
+                      values[which.index(j)].append(elapsed)
+              p._reconstruct=new
+              med=[round(statistics.median(v[1:]),4) for v in values]
+              print('RESULT',label,'repetitions',len(values[0])-1,'versions',which,'ms',med,'ratio',round(med[0]/med[1],3),'bytes',len(expected))
+          with TemporaryDirectory() as directory:
+              root=Path(directory)
+              filename='dmel-all-no-analysis-r5.49_50k_lines.gff'
+              db=gf.create_db(gf.example_filename(filename),str(root/'test.db'),keep_order=True,merge_strategy='create_unique')
+              features=list(db.all_features())
+              print('INPUT',len(features),'features')
+              assert len(features)>25000
+              small=features[::3]
+              def serialize():
+                  return '\n'.join(str(f) for f in small).encode('utf8')
+              for keep,sort in [(False,False),(True,True),(True,False)]:
+                  for f in small:
+                      f.keep_order=keep
+                      f.sort_attribute_values=sort
+                  measure('serialize subset '+str((keep,sort)),serialize,[0,1,2,3],1)
+              for scenario,text in [('plain','beta subunit alpha kinase '*9),('many escapes',';%&\t,\r='*32),('unicode','蛋白质 αβ '*32),('short','a')]:
+                  def render():
+                      attrs={'Note':[text]}
+                      return '\n'.join(p._reconstruct(attrs,k.dialect) for _ in range(1800)).encode()
+                  measure(scenario,render,[0,1,2,3],1)
+              del small,features
+              output=root/'test.gff'
+              def export():
+                  with output.open('w',encoding='utf-8') as stream:
+                      for f in db.all_features():
+                          stream.write(str(f)+'\n')
+                  return output.read_bytes()
+              db.keep_order=True
+              db.sort_attribute_values=False
+              measure('SQLite all_features to GFF including readback',export,[0,1],2)
+              db.conn.close()
+          PY
+      - name: Run regression tests
+        if: always()
+        run: python -m pytest --tb=short
