@@ -1,0 +1,169 @@
+name: Verify default and release GFF3 exports after actual Git merges
+on:
+  push:
+    branches: ['verify/gff3-merge-6c1f88e']
+permissions:
+  contents: read
+jobs:
+  exports:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: '3.10', base: master}
+          - {python: '3.11', base: master}
+          - {python: '3.12', base: master}
+          - {python: '3.12', base: v0.15rc}
+          - {python: '3.12', base: quote-overrides}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 6c1f88e41303fb43adcf0bd74633ab7de1354602
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify patch and emulate upstream retargeting
+        shell: bash
+        run: |
+          set -eu
+          tip=$(git rev-parse HEAD)
+          base=$(git rev-parse HEAD^)
+          echo "CANDIDATE $tip BASE $base"
+          test "$tip" = 6c1f88e41303fb43adcf0bd74633ab7de1354602
+          test "$base" = 6b84330f472dd2b4c69e36f319da7ade95bd5961
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          old=96c8bae6dff47ee24b9a1453c9a419bb244c93e2
+          git fetch --no-tags origin "$old"
+          git diff --exit-code "$old" HEAD -- . ':!gffutils/parser.py'
+          git diff "$old" HEAD -- gffutils/parser.py
+          case ${{ matrix.base }} in
+            v0.15rc) base=e041e0f34edb32ad2a1a5212e13877b9a40c6e24 ;;
+            quote-overrides) base=fbdbb5c5e333819bdd4ac83cf1af2d9d050bce15 ;;
+          esac
+          if [ "${{ matrix.base }}" != master ]; then
+            git fetch --no-tags https://github.com/daler/gffutils.git "$base"
+            prior=$(git merge-tree --write-tree "$base" "$old")
+            echo "PREVIOUS MERGE $prior"
+            git show "$prior:gffutils/parser.py" | grep -E '^(import re|_quote_pattern)' || true
+            merged=$(git merge-tree --write-tree "$base" "$tip")
+            echo "MERGED $base $merged"
+            git diff --stat "$base" "$merged"
+            git checkout --detach "$base"
+            git checkout "$merged" -- gffutils/parser.py gffutils/test/test_issues.py
+            test "$(git write-tree)" = "$merged"
+          fi
+          test "$(grep -c '^import re$' gffutils/parser.py)" = 1
+          git show "$base:gffutils/parser.py" > ../oldparser.py
+          if [ "${{ matrix.python }}" = '3.12' ] && [ "${{ matrix.base }}" != quote-overrides ]; then
+            git fetch --no-tags origin d2629c9883c10eada9e8314729ecd0601a913bce
+            git show d2629c9883c10eada9e8314729ecd0601a913bce:gffutils/gffwriter.py > ../writer.py
+          fi
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '${{ matrix.python }}'
+      - name: Install and build
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bedtools
+          python -m pip install build
+          python -m build
+          python -m pip install -e '.[test,optional]'
+      - name: Compare the merged code with each actual upstream
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import platform, sqlite3, itertools, gc, time, statistics, sys, subprocess
+          import gffutils as gf
+          from gffutils import parser, constants, gffwriter, attributes
+          assert Path(parser.__file__).resolve()==Path('gffutils/parser.py').resolve()
+          print('ENV',platform.python_version(),sqlite3.sqlite_version,gf.__version__,parser.__file__)
+          def load(src, name):
+              ns=dict(vars(parser))
+              exec(compile(src, name, 'exec'), ns)
+              return ns
+          old_text=Path('../oldparser.py').read_text()
+          old=load(old_text[old_text.index('def _reconstruct('):],'reference')['_reconstruct']
+          new=parser._reconstruct
+          def render(fn, obj, d):
+              try:
+                  return fn(obj,d,keep_order=True,sort_attribute_values=False)
+              except Exception as err:
+                  return type(err),str(err)
+          d=dict(constants.dialect)
+          for start in range(0,sys.maxunicode+1,4096):
+              text=''.join(map(chr,range(start,min(sys.maxunicode+1,start+4096))))
+              result=new({'Note':[text]},d)
+              assert old({'Note':[text]},d)==result
+              expected='Note='+''.join('%%%02X'%ord(ch) if ord(ch)<32 or ord(ch)==127 or ch in '%;=&,' else ch for ch in text)
+              assert result==expected
+          print('CONTROL all Unicode code points agree in 4096-character chunks')
+          total=0
+          for always,ignore,quoted,repeated,fmt in itertools.product([True,False],[True,False],[True,False],[True,False],['gff3','gtf']):
+              constants.always_return_list=always
+              constants.ignore_url_escape_characters=ignore
+              for overrides in [{}, {'Target':False,'Name':True}]:
+                  dialect=dict(d,fmt=fmt)
+                  dialect.update({'quoted GFF2 values':quoted,'repeated keys':repeated,'quote overrides':overrides})
+                  for value in ['','abc','x;y%2C','☃\t中文','αβ','%','a, b','a\n\x01','a%20;b=1','"x"', [''], ['x','y'],['a',';'],[None],['é&','😀',''],[0]]:
+                      obj=attributes.Attributes({'Target':'test 1 4','Name':value})
+                      assert render(old,obj,dialect)==render(new,obj,dialect)
+                      total+=1
+          constants.always_return_list=True
+          constants.ignore_url_escape_characters=False
+          print('CONTROL',total,'Attributes cases incl list setting, quote overrides and exceptions')
+          if not Path('../writer.py').exists():
+              sys.exit(0)
+          writer=load(Path('../writer.py').read_text(),'writer')['GFFWriter']
+          orig=gffwriter.GFFWriter
+          versions=[(old,orig),(old,writer),(new,orig)]
+          print('VERSIONS 0 original, 1 writer-only, 2 parser-only')
+          with TemporaryDirectory() as tmp:
+              directory=Path(tmp)
+              out=directory/'out.gff'
+              db=gf.create_db(gf.example_filename('dmel-all-no-analysis-r5.49_50k_lines.gff'),str(directory/'d.db'),keep_order=True,merge_strategy='create_unique')
+              db.sort_attribute_values=False
+              genes=[f.id for f in db.features_of_type('gene')]
+              assert len(genes)==631
+              n=db.count_features_of_type()
+              assert n==49981
+              print('INPUT',n,len(genes))
+              for method in ('genes','all'):
+                  which=[0,1,2] if method=='genes' else [0,2]
+                  expected=None
+                  samples={j:[] for j in which}
+                  orders=list(itertools.permutations(which))
+                  for r,order in enumerate([which]+orders*(2 if method=='genes' else 5)):
+                      for j in order:
+                          parser._reconstruct,cls=versions[j]
+                          gc.collect()
+                          start=time.perf_counter_ns()
+                          if method=='genes':
+                              w=cls(out,with_header=False)
+                              for gene in genes:
+                                  w.write_gene_recs(db,gene)
+                              w.close()
+                          else:
+                              with out.open('w',encoding='utf-8') as stream:
+                                  for f in db.all_features():
+                                      stream.write(str(f)+'\n')
+                          elapsed=(time.perf_counter_ns()-start)*1e-6
+                          data=out.read_bytes()
+                          if expected is None:
+                              expected=data
+                          assert data==expected and data
+                          if r: samples[j].append(round(elapsed,3))
+                  med=[round(statistics.median(samples[j]),3) for j in which]
+                  print('SAMPLES',method,samples)
+                  print('RESULT',method,'bytes identical',len(expected),'warmups 1, rounds',r,'versions',which,'median ms',med,'time saved %',round(100*(1-med[-1]/med[0]),2))
+              db.conn.close()
+          PY
+      - name: Test the resulting tree
+        run: python -m pytest --tb=short
+      - name: Test documentation
+        if: matrix.python == '3.12' && matrix.base == 'master'
+        run: |
+          python -m pip install -e '.[docs]'
+          make -C doc doctest
