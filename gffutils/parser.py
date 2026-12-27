@@ -1,7 +1,7 @@
 # Portions copied over from BCBio.GFF.GFFParser
 
-import re
 import collections
+import re
 from urllib import parse
 from gffutils import constants
 from gffutils.exceptions import AttributeStringError
@@ -91,6 +91,7 @@ class Quoter(collections.defaultdict):
 
 
 quoter = Quoter()
+_quote_pattern = re.compile("[" + re.escape(_to_quote) + "]")
 
 
 def _split_keyvals(keyval_str, dialect=None):
@@ -358,7 +359,10 @@ def _reconstruct(keyvals, dialect, keep_order=False, sort_attribute_values=False
         for k, v in keyvals.items():
             attributes[k] = []
             for i in v:
-                attributes[k].append("".join([quoter[j] for j in i]))
+                if type(i) is str and not _quote_pattern.search(i):
+                    attributes[k].append(i)
+                else:
+                    attributes[k].append("".join([quoter[j] for j in i]))
 
     # May need to split multiple values into multiple key/val pairs
     if dialect["repeated keys"]:
