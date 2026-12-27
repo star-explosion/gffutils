@@ -1,0 +1,179 @@
+name: Verify release GFF3 quoting and measure attribute mix
+on:
+  push:
+    branches: ['verify/gff3-rc-74d8e0f']
+permissions:
+  contents: read
+jobs:
+  exports:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: '3.10', base: rc}
+          - {python: '3.11', base: rc}
+          - {python: '3.12', base: rc}
+          - {python: '3.12', base: overrides}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 74d8e0febaa9e844f56adabf9402914addfd8c4a
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the proposed revision and test with or without PR 258
+        run: |
+          tip=$(git rev-parse HEAD)
+          base=$(git rev-parse HEAD^)
+          echo "CANDIDATE $tip BASE $base"
+          test "$tip" = 74d8e0febaa9e844f56adabf9402914addfd8c4a
+          test "$base" = e041e0f34edb32ad2a1a5212e13877b9a40c6e24
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          if [ "${{ matrix.base }}" = overrides ]; then
+            git fetch --no-tags https://github.com/daler/gffutils.git refs/pull/258/head
+            other=$(git rev-parse FETCH_HEAD)
+            test "$other" = fbdbb5c5e333819bdd4ac83cf1af2d9d050bce15
+            base=$(git merge-tree --write-tree "$base" "$other")
+            merged=$(git merge-tree --write-tree "$tip" "$other")
+            echo "MERGE parent $base vs $merged"
+            git diff --stat "$base" "$merged"
+            git restore --source="$merged" --staged --worktree -- .
+            test "$(git write-tree)" = "$merged"
+          fi
+          git show "$base:gffutils/parser.py" > ../oldparser.py
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '${{ matrix.python }}'
+      - name: Install and build
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bedtools
+          python -m pip install build
+          python -m build
+          python -m pip install -e '.[test,optional]'
+      - name: Compare the merged code with each actual upstream
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import platform, sqlite3, itertools, gc, time, statistics, sys, subprocess
+          import gffutils as gf
+          from gffutils import parser, constants, gffwriter, attributes
+          assert Path(parser.__file__).resolve()==Path('gffutils/parser.py').resolve()
+          print('ENV',platform.python_version(),sqlite3.sqlite_version,gf.__version__,parser.__file__)
+          def load(src, name):
+              ns=dict(vars(parser))
+              exec(compile(src, name, 'exec'), ns)
+              return ns
+          old_text=Path('../oldparser.py').read_text()
+          old=load(old_text[old_text.index('def _reconstruct('):],'reference')['_reconstruct']
+          new=parser._reconstruct
+          def render(fn, obj, d):
+              try:
+                  return fn(obj,d,keep_order=True,sort_attribute_values=False)
+              except Exception as err:
+                  return type(err),str(err)
+          d=dict(constants.dialect)
+          for start in range(0,sys.maxunicode+1,4096):
+              text=''.join(map(chr,range(start,min(sys.maxunicode+1,start+4096))))
+              result=new({'Note':[text]},d)
+              assert old({'Note':[text]},d)==result
+              expected='Note='+''.join('%%%02X'%ord(ch) if ord(ch)<32 or ord(ch)==127 or ch in '%;=&,' else ch for ch in text)
+              assert result==expected
+          print('CONTROL all Unicode code points agree in 4096-character chunks')
+          total=0
+          for always,ignore,quoted,repeated,fmt in itertools.product([True,False],[True,False],[True,False],[True,False],['gff3','gtf']):
+              constants.always_return_list=always
+              constants.ignore_url_escape_characters=ignore
+              for overrides in [{}, {'Target':False,'Name':True}]:
+                  dialect=dict(d,fmt=fmt)
+                  dialect.update({'quoted GFF2 values':quoted,'repeated keys':repeated,'quote overrides':overrides})
+                  for value in ['','abc','x;y%2C','☃\t中文','αβ','%','a, b','a\n\x01','a%20;b=1','"x"', [''], ['x','y'],['a',';'],[None],['é&','😀',''],[0]]:
+                      obj=attributes.Attributes({'Target':'test 1 4','Name':value})
+                      assert render(old,obj,dialect)==render(new,obj,dialect)
+                      total+=1
+          constants.always_return_list=True
+          constants.ignore_url_escape_characters=False
+          print('CONTROL',total,'Attributes cases incl list setting, quote overrides and exceptions')
+          print('CPU',next(s for s in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in s))
+          if '${{ matrix.base }}'=='overrides':
+              dd=dict(d,**{'quote overrides':{'Name':True,'Target':False}})
+              opts={'Name':['x;y'],'Target':['m 3 4']}
+              assert old(opts,dd)==new(opts,dd)=='Name="x%3By";Target=m 3 4'
+              print('CONTROL PR 258 explicit overrides and percent encoding')
+              sys.exit()
+          import random
+          code=Path('gffutils/parser.py').read_text()
+          code=code[code.index('def _reconstruct('):]
+          line='if type(i) is str and not _quote_pattern.search(i):'
+          assert code.count(line)==1
+          table=str.maketrans({x:parser.quoter[x] for x in parser._to_quote})
+          ns=dict(vars(parser),table=table)
+          exec(compile(code.replace(line,'if type(i) is str and _quote_pattern.search(i):\n                    attributes[k].append(i.translate(table))\n                elif type(i) is str:'),'hybrid','exec'),ns)
+          versions=[old,new,ns['_reconstruct']]
+          print('CONTROL 0 release, 1 candidate, 2 experimental translate only on regex matches')
+          def measure(label,run,which,cycles):
+              samples={i:[] for i in which}
+              expected=None
+              orders=list(itertools.permutations(which))
+              for n,order in enumerate([which]+orders*cycles):
+                  for i in order:
+                      parser._reconstruct=versions[i]
+                      gc.collect()
+                      start=time.perf_counter_ns()
+                      result=run()
+                      elapsed=(time.perf_counter_ns()-start)*1e-6
+                      buf=result.read_bytes() if isinstance(result,Path) else result
+                      if expected is None:expected=buf
+                      assert buf==expected and len(buf)>0
+                      if n:samples[i].append(elapsed)
+              parser._reconstruct=new
+              med=[round(statistics.median(samples[i]),4) for i in which]
+              print('RESULT',label,'n',n,'versions',which,'bytes',len(expected),'median ms',med,'candidate saved %',round(100*(1-med[1]/med[0]),2),'wins',sum(a>b for a,b in zip(samples[0],samples[1])))
+          rng=random.Random(258)
+          for label,value in [('dense',';%&\t,\r='*32),('sparse','x'*100+';'+'y'*100),('unicode','αβγ'*30+','+'η'*50),('one','a'),('usual','ID:Example001')]:
+              obj={'Note':[value]}
+              measure(label,lambda: '\n'.join(parser._reconstruct(obj,d) for _ in range(1800)).encode(),(0,1,2),2)
+          with TemporaryDirectory() as tmp:
+              root=Path(tmp)
+              db=gf.create_db(gf.example_filename('dmel-all-no-analysis-r5.49_50k_lines.gff'),str(root/'real.db'),keep_order=True,merge_strategy='create_unique')
+              db.keep_order=True
+              db.sort_attribute_values=False
+              feats=list(db.all_features())
+              assert len(feats)==49981
+              count=escaped=chars=special=0
+              for f in feats:
+                  assert f.dialect['fmt']=='gff3'
+                  for vs in f.attributes.values():
+                      for v in vs:
+                          assert type(v) is str
+                          count+=1
+                          matches=sum(ch in parser._to_quote for ch in v)
+                          assert bool(matches)==bool(parser._quote_pattern.search(v))
+                          escaped+=bool(matches)
+                          chars+=len(v)
+                          special+=matches
+              print('INPUT',len(feats),'rows',count,'values',escaped,'need escapes',chars,'characters',special,'reserved')
+              if '${{ matrix.python }}'=='3.12':
+                  sub=feats[::3]
+                  measure('subset',lambda:'\n'.join(str(f) for f in sub).encode(),(0,1,2),2)
+                  del sub
+              del feats
+              out=root/'all.gff'
+              def export():
+                  with out.open('w',encoding='utf-8') as fh:
+                      for f in db.all_features():fh.write(str(f)+'\n')
+                  return out
+              measure('all features',export,(0,1),5)
+              db.conn.close()
+          PY
+      - name: Run release regression tests
+        if: always()
+        run: python -m pytest --tb=short
+      - name: Test release documentation
+        if: matrix.python == '3.12' && matrix.base == 'rc'
+        run: |
+          python -m pip install -e '.[docs]'
+          make -C doc doctest
