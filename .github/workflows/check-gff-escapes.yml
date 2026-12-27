@@ -1,0 +1,100 @@
+name: Compare GFF3 exports with frequent escapes and GTF controls
+on:
+  push:
+    branches: ['verify/gff3-mixed-exports-74d8e0f']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 74d8e0febaa9e844f56adabf9402914addfd8c4a
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify parent and install release sources
+        run: |
+          test "$(git rev-parse HEAD)" = 74d8e0febaa9e844f56adabf9402914addfd8c4a
+          test "$(git rev-parse HEAD^)" = e041e0f34edb32ad2a1a5212e13877b9a40c6e24
+          git diff --check HEAD^ HEAD
+          git show HEAD^:gffutils/parser.py > upstream_parser.py
+          python -m pip install -e .
+          lscpu | grep 'Model name'
+      - name: Read unmodified JBrowse and PyRanges annotation fixtures
+        run: |
+          src=https://raw.githubusercontent.com/GMOD/jbrowse/11827dc2ef385fb3dd0884e587751835077559fa
+          curl --retry 3 -fsSL "$src/sample_data/raw/yeast_chr1+2/yeast_chr1+2.gff3" -o yeast.gff3
+          curl --retry 3 -fsSL "$src/sample_data/raw/yeast_gbk/NC_001133.gbk.gff" -o gbk.gff
+          curl --retry 3 -fsSL "$src/tests/data/SL2.40ch10_sample.gff3" -o tomato.gff3
+          curl --retry 3 -fsSL "$src/tests/data/au9_scaffold_subset_sync.gff3" -o scaffold.gff3
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/pyranges/pyranges1/4b74e9fc8228cd8c69ee44bdd5e606d7a8182242/pyranges1/data/gencode_human.gtf.gz -o human.gtf.gz
+      - name: Compare bytes, parsed attributes, escape counts and complete database export times
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import sqlite3,statistics,time,platform,collections,copy
+          import gffutils as gf
+          from gffutils import parser,constants
+          from gffutils.feature import feature_from_line
+          import upstream_parser
+          assert Path(parser.__file__).resolve()==Path('gffutils/parser.py').resolve()
+          print('ENV',platform.python_version(),sqlite3.sqlite_version,gf.__version__,parser.__file__)
+          before=upstream_parser._reconstruct
+          after=parser._reconstruct
+          special=set(chr(c) for c in range(32))|set('%;=&,\x7f')
+          assert special==set(parser._to_quote)==set(upstream_parser._to_quote)
+          def attrs(feat):
+              return {k:list(v) for k,v in feat.attributes.items()}
+          for name,size in [('yeast.gff3',312303),('gbk.gff',318038),('tomato.gff3',426336),('scaffold.gff3',662987),('human.gtf.gz',81253)]:
+              assert Path(name).stat().st_size==size
+              db=gf.create_db(name,name+'.db',keep_order=True,merge_strategy='create_unique',disable_infer_genes=True,disable_infer_transcripts=True)
+              db.keep_order=True
+              db.sort_attribute_values=False
+              feats=list(db.all_features())
+              vals=[val for f in feats for vs in f.attributes.values() for val in vs]
+              escaped=sum(not special.isdisjoint(v) for v in vals)
+              print('INPUT',name,db.dialect['fmt'],len(feats),len(vals),'need escapes',escaped,'raw values with reserved symbols')
+              assert len(feats)>100 and all(type(v) is str for v in vals)
+              if name.endswith('gtf.gz'): assert db.dialect['fmt']=='gtf'
+              else: assert db.dialect['fmt']=='gff3'
+              out=Path('export.txt')
+              def export(fn):
+                  parser._reconstruct=fn
+                  start=time.perf_counter_ns()
+                  with out.open('w',encoding='utf-8') as stream:
+                      for feat in db.all_features():
+                          stream.write(str(feat)+'\n')
+                  elapsed=(time.perf_counter_ns()-start)/1e6
+                  return elapsed,out.read_bytes()
+              samples=[[],[]]
+              reference=None
+              for n in range(-2,12):
+                  for k in ([0,1] if n%2==0 else [1,0]):
+                      ms,raw=export((before,after)[k])
+                      if reference is None: reference=raw
+                      assert raw==reference and raw,(name,n,k)
+                      if n>=0:samples[k].append(ms)
+              parser._reconstruct=after
+              a,b=[statistics.median(t) for t in samples]
+              print('RESULT',name,len(raw),'bytes, 28 equal exports, median ms',round(a,4),round(b,4),'saved %',round(100*(1-b/a),2),'wins',sum(i>j for i,j in zip(*samples)))
+              lines=raw.decode().splitlines()
+              assert len(lines)==len(feats)
+              changed=[]
+              for i,(f,line) in enumerate(zip(feats,lines)):
+                  obj=feature_from_line(line,dialect=copy.deepcopy(db.dialect),keep_order=True)
+                  if attrs(f)!=attrs(obj): changed.append(i)
+              print('CHECK',name,'round-trip attribute differences versus input',len(changed),'first indices',changed[:3])
+              if changed:
+                  for i in changed:
+                      fields=lines[i].split('\t')
+                      rc_values,_=upstream_parser._split_keyvals(fields[8],dialect=copy.deepcopy(db.dialect))
+                      assert dict(rc_values.items())==attrs(feature_from_line(lines[i],dialect=copy.deepcopy(db.dialect),keep_order=True))
+              db.conn.close()
+          print('MATCH 140 complete exports over five input files')
+          PY
+          git diff --exit-code HEAD -- gffutils/parser.py gffutils/test/test_issues.py
