@@ -222,6 +222,12 @@ def test_pr_172():
     db = gffutils.create_db(tmp, ":memory:")
 
 
+def test_gff3_attribute_escaping():
+    attrs = {"Note": ["plain text α", "A%;=&,\t\n\r\x00\x1f\x7f", ""]}
+    expected = "Note=plain text α,A%25%3B%3D%26%2C%09%0A%0D%00%1F%7F,"
+    assert gffutils.parser._reconstruct(attrs, gffutils.constants.dialect) == expected
+
+
 def test_pr_171():
     q = gffutils.parser.Quoter()
     assert q.__missing__("\n") == "%0A"
