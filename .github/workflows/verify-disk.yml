@@ -1,0 +1,104 @@
+name: Compare file-backed gene exports on master and v0.15rc
+on:
+  push:
+    branches: ['verify/gffwriter-disk-d2629c9']
+permissions:
+  contents: read
+jobs:
+  file-export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        upstream: [master, v0.15rc]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: d2629c9883c10eada9e8314729ecd0601a913bce
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check exact code and apply the same patch on the release candidate
+        run: |
+          test "$(git rev-parse HEAD)" = d2629c9883c10eada9e8314729ecd0601a913bce
+          test "$(git rev-parse HEAD^)" = 6b84330f472dd2b4c69e36f319da7ade95bd5961
+          git diff --check HEAD^ HEAD
+          git diff HEAD^ HEAD > "$RUNNER_TEMP/writer.patch"
+          if [ "${{ matrix.upstream }}" = v0.15rc ]; then
+            git fetch --no-tags --depth=1 https://github.com/daler/gffutils.git e041e0f34edb32ad2a1a5212e13877b9a40c6e24
+            git checkout --detach e041e0f34edb32ad2a1a5212e13877b9a40c6e24
+            git apply --check "$RUNNER_TEMP/writer.patch"
+            git apply "$RUNNER_TEMP/writer.patch"
+            git diff --exit-code d2629c9883c10eada9e8314729ecd0601a913bce -- gffutils/gffwriter.py gffutils/test/test_1.py
+          fi
+          git rev-parse HEAD
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build and install
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bedtools
+          python -m pip install build
+          python -m build
+          python -m pip install -e '.[test,optional]'
+      - name: Compare GFF bytes, SELECT counts and elapsed writer time
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import gc, platform, sqlite3, statistics, subprocess, time
+          import gffutils as gf
+          import gffutils.gffwriter as gw
+          assert Path(gw.__file__).resolve() == Path('gffutils/gffwriter.py').resolve()
+          print("ENV", platform.python_version(), sqlite3.sqlite_version, gf.__version__)
+          ns = {}
+          parent = subprocess.check_output(['git', 'show', '6b84330f472dd2b4c69e36f319da7ade95bd5961:gffutils/gffwriter.py'], text=True)
+          exec(compile(parent, 'original/gffwriter.py', 'exec'), ns)
+          writers = [ns['GFFWriter'], gw.GFFWriter]
+          def export(version, output):
+              writer = writers[version](output, with_header=False)
+              for gene in genes:
+                  writer.write_gene_recs(db, gene)
+              writer.close()
+          with TemporaryDirectory() as directory:
+              root = Path(directory)
+              filename = 'dmel-all-no-analysis-r5.49_50k_lines.gff'
+              database = str(root / 'genes.db')
+              created = gf.create_db(gf.example_filename(filename), database, keep_order=True, merge_strategy='create_unique')
+              created.conn.close()
+              for keep, sort in [(False,False), (True,True), (True,False)]:
+                  db = gf.FeatureDB(database, keep_order=keep, sort_attribute_values=sort)
+                  genes = [g.id for g in db.features_of_type('gene')]
+                  mrnas = sum(1 for g in genes for _ in db.children(g, featuretype='mRNA'))
+                  assert (len(genes), mrnas) == (631,1102)
+                  paths = [root / 'original.gff', root / 'updated.gff']
+                  queries = [0,0]
+                  def trace(sql):
+                      if sql.lstrip().upper().startswith('SELECT'):
+                          queries[i] += 1
+                  for i in (0,1):
+                      db.conn.set_trace_callback(trace)
+                      export(i, paths[i])
+                      db.conn.set_trace_callback(None)
+                  expected = paths[0].read_bytes()
+                  assert expected and expected == paths[1].read_bytes()
+                  print("CONTROL", "keep_order", keep, "sort_attribute_values", sort, len(genes), mrnas, len(expected), "bytes identical, SELECTs", queries)
+                  assert queries[0]-queries[1] == len(genes)+mrnas
+                  if keep and not sort:
+                      samples = [[],[]]
+                      for trial in range(8):
+                          for i in (trial%2,1-trial%2):
+                              gc.collect()
+                              start = time.perf_counter()
+                              export(i, paths[i])
+                              samples[i].append(round(1000*(time.perf_counter()-start),3))
+                              assert paths[i].read_bytes() == expected
+                      old,new = map(statistics.median,samples)
+                      print("SAMPLES", samples)
+                      print("RESULT", "file-backed SQLite to GFF, warm, writer open through close, median ms", old, new, "time saved %", round(100*(1-new/old),2))
+                  db.conn.close()
+          PY
+      - name: Run regression suite
+        if: always()
+        run: python -m pytest --tb=short
