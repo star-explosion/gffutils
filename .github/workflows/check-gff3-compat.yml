@@ -1,0 +1,110 @@
+name: Compare GFF3 output on RC with unique ID and quoting changes
+on:
+  push:
+    branches: ['verify/gff3-rc-257-258-74d8e0f']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 74d8e0febaa9e844f56adabf9402914addfd8c4a
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Verify inputs and compute merge trees without publishing them
+        run: |
+          set -eu
+          base=e041e0f34edb32ad2a1a5212e13877b9a40c6e24
+          patch=74d8e0febaa9e844f56adabf9402914addfd8c4a
+          master=6b84330f472dd2b4c69e36f319da7ade95bd5961
+          test "$(git rev-parse HEAD)" = "$patch"
+          test "$(git rev-parse HEAD^)" = "$base"
+          git diff --check "$base" "$patch"
+          git fetch --no-tags https://github.com/daler/gffutils.git refs/pull/257/head:refs/peer/257 refs/pull/258/head:refs/peer/258
+          test "$(git rev-parse refs/peer/257)" = abc1837ff635309f547d1bcc9518a6d962e3a4f3
+          test "$(git rev-parse refs/peer/258)" = fbdbb5c5e333819bdd4ac83cf1af2d9d050bce15
+          git diff --stat "$master" refs/peer/257
+          git diff --stat "$master" refs/peer/258
+          git config user.name 'Merge check'
+          git config user.email 'check@example.invalid'
+          merge_pair() {
+            tree=$(git merge-tree --write-tree "$1" "$2") || { echo "$tree" >&2; return 1; }
+            git commit-tree "$tree" -p "$1" -p "$2" -m "local check"
+          }
+          one=$(merge_pair "$base" refs/peer/257)
+          both=$(merge_pair "$one" refs/peer/258)
+          reverse=$(merge_pair "$(merge_pair "$base" refs/peer/258)" refs/peer/257)
+          git diff --exit-code "$both" "$reverse"
+          for mode in one both; do
+            before=$one
+            if [ "$mode" = both ]; then before=$both; fi
+            after=$(merge_pair "$before" "$patch")
+            other=$(merge_pair "$patch" refs/peer/257)
+            if [ "$mode" = both ]; then other=$(merge_pair "$other" refs/peer/258); fi
+            git diff --exit-code "$after" "$other"
+            git diff --check "$before" "$after"
+            git diff --stat "$before" "$after"
+            git diff "$base" "$patch" --unified=0 | grep '^[+-]' > ../original.diff
+            git diff "$before" "$after" --unified=0 | grep '^[+-]' > ../actual.diff
+            cmp ../original.diff ../actual.diff
+            echo "TREE $mode $(git rev-parse "$before^{tree}") $(git rev-parse "$after^{tree}")"
+            git worktree add --quiet --detach "../$mode-before" "$before"
+            git worktree add --quiet --detach "../$mode-after" "$after"
+          done
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bedtools
+          python -m pip install -e '.[test,optional]'
+      - name: Test each merged baseline and its candidate in separate processes
+        run: |
+          set -eu
+          for mode in one both; do
+            for version in before after; do
+              echo "SUITE $mode $version"
+              (
+                cd "../$mode-$version"
+                python -m pytest --tb=short -q
+                python - "$mode" "$version" <<'PY'
+          from pathlib import Path
+          import sys, platform, sqlite3
+          from urllib.parse import unquote
+          import gffutils as gf
+          from gffutils import helpers, parser
+          mode,version=sys.argv[1:]
+          assert Path(parser.__file__).resolve()==Path('gffutils/parser.py').resolve()
+          print('ENV',platform.python_version(),sqlite3.sqlite_version,mode,version)
+          ids=['gene_1','gene_2','gene','gene','gene']
+          cases=0
+          with open('../'+mode+'-'+version+'.txt','w',encoding='utf8') as out:
+              for quoted in ([False,True] if mode=='both' else [False]):
+                  for strategy in ('create_unique','merge'):
+                      for val in ['plain','α','a%3Bb','a%2Cb','x%3Dy','x%25y','x%26y','a%09b']:
+                          text=''
+                          for i,ident in enumerate(ids):
+                              name='"'+val+'"' if quoted else val
+                              text+=f'chr1\t.\tgene\t{i*2+1}\t{i*2+2}\t.\t+\t.\tID={ident};Name={name}\n'
+                          dialect=helpers.infer_dialect('ID=a;Name=first')
+                          if quoted:
+                              dialect['quote overrides']={'Name':True}
+                          db=gf.create_db(text,':memory:',from_string=True,merge_strategy=strategy,dialect=dialect,keep_order=True)
+                          rows=sorted(db.all_features(),key=lambda x:x.start)
+                          assert [r.id for r in rows]==ids[:3]+['gene_3','gene_4']
+                          for row in rows:
+                              assert row.attributes['Name']==[unquote(val)]
+                              out.write(row.id+'\t'+str(row)+'\n')
+                          db.conn.close()
+                          cases+=1
+          print('CHECK',mode,version,cases,'databases',cases*5,'features')
+          PY
+              )
+            done
+            cmp "../$mode-before.txt" "../$mode-after.txt"
+            echo "MATCH $mode exact identifiers and emitted bytes"
+          done
